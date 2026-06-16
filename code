@@ -1,0 +1,138 @@
+"""
+Single-Cell RNA-Seq Denoising and Clustering using a Deep Autoencoder
+Author: [Azam Jannesari]
+Date: June 2026
+Description: This notebook implements a custom PyTorch Autoencoder to impute dropout 
+             events and filter technical noise in scRNA-seq benchmark data (PBMC3k).
+"""
+
+# ==========================================
+# 1. INSTALLATION & ENVIRONMENT SETUP
+# ==========================================
+# Install the core single-cell analysis suite (Scanpy and Anndata)
+!pip install scanpy anndata leidenalg igraph --quiet
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader, TensorDataset
+import scanpy as sc
+import numpy as np
+
+# Set random seed for reproducibility
+torch.manual_seed(42)
+np.random.seed(42)
+
+# ==========================================
+# 2. DATA LOADING & PREPROCESSING (QC)
+# ==========================================
+print("Loading human PBMC3k benchmark dataset...")
+adata = sc.datasets.pbmc3k()
+adata.var_names_make_unique()
+
+# Identify mitochondrial genes to monitor cell cell viability
+adata.var['mt'] = adata.var_names.str.startswith('MT-')
+
+# Calculate quality control (QC) metrics
+sc.pp.calculate_qc_metrics(adata, qc_vars=['mt'], percent_top=None, inplace=True)
+
+# Filter low-quality cells and poorly expressed genes
+sc.pp.filter_cells(adata, min_genes=200)
+sc.pp.filter_genes(adata, min_cells=3)
+
+# Remove dying cells containing more than 5% mitochondrial counts
+adata = adata[adata.obs['pct_counts_mt'] < 5.0, :]
+
+# Total-count normalization and log-transformation
+sc.pp.normalize_total(adata, target_sum=1e4)
+sc.pp.log1p(adata)
+
+print(f"Preprocessing complete. Remaining cells: {adata.n_obs}, Genes: {adata.n_vars}")
+
+# ==========================================
+# 3. PREPARING TENSORS FOR PYTORCH
+# ==========================================
+# Extract the normalized expression matrix
+input_dim = adata.n_vars
+dense_matrix = adata.X.toarray() if hasattr(adata.X, "toarray") else adata.X
+
+# Convert to PyTorch tensors and initialize DataLoader
+data_tensor = torch.tensor(dense_matrix, dtype=torch.float32)
+dataset = TensorDataset(data_tensor)
+dataloader = DataLoader(dataset, batch_size=64, shuffle=True)
+
+# ==========================================
+# 4. AUTOENCODER ARCHITECTURE DEFINITION
+# ==========================================
+class SingleCellAutoencoder(nn.Module):
+    def __init__(self, input_dim):
+        super(SingleCellAutoencoder, self).__init__()
+        
+        # Encoder: Compresses high-dimensional gene profiles into 32 key latent features
+        self.encoder = nn.Sequential(
+            nn.Linear(input_dim, 256),
+            nn.ReLU(),
+            nn.Linear(256, 32)  # Latent Bottleneck Space
+        )
+        
+        # Decoder: Reconstructs clean data and resolves missing dropout entries
+        self.decoder = nn.Sequential(
+            nn.Linear(32, 256),
+            nn.ReLU(),
+            nn.Linear(256, input_dim)
+        )
+
+    def forward(self, x):
+        latent = self.encoder(x)
+        reconstructed = self.decoder(latent)
+        return reconstructed, latent
+
+# Initialize model, Mean Squared Error (MSE) loss, and Adam optimizer
+model = SingleCellAutoencoder(input_dim)
+criterion = nn.MSELoss()
+optimizer = optim.Adam(model.parameters(), lr=0.001)
+
+# ==========================================
+# 5. MODEL TRAINING (DENOISING PHASE)
+# ==========================================
+print("\nTraining the Deep Autoencoder...")
+model.train()
+for epoch in range(20):
+    total_loss = 0
+    for batch in dataloader:
+        inputs = batch[0]
+        optimizer.zero_grad()
+        outputs, _ = model(inputs)
+        loss = criterion(outputs, inputs)
+        loss.backward()
+        optimizer.step()
+        total_loss += loss.item()
+    
+    if (epoch + 1) % 5 == 0:
+        print(f"Epoch [{epoch+1}/20] ------ Current Loss: {total_loss/len(dataloader):.4f}")
+
+print("Autoencoder training successfully completed!")
+
+# ==========================================
+# 6. LATENT EXTRACTION & CELL CLUSTERING
+# ==========================================
+model.eval()
+with torch.no_grad():
+    # Extract the low-dimensional latent features representing clean biology
+    _, latent_features = model(data_tensor)
+
+# Store latent features back into the AnnData object for Scanpy tools
+adata.obsm['X_autoencoder'] = latent_features.numpy()
+
+# Compute cellular neighborhood graph using our deep learning representations
+sc.pp.neighbors(adata, use_rep='X_autoencoder', n_neighbors=15)
+
+# Execute Leiden community detection algorithm for cluster definition
+sc.tl.leiden(adata, resolution=0.5)
+
+# Run UMAP dimensionality reduction for 2D embedding visualization
+sc.tl.umap(adata)
+
+# Plot and save the final cluster representation map
+print("\nGenerating final UMAP cell cluster plot...")
+sc.pl.umap(adata, color=['leiden'], title='Cell Populations Mapped by Deep Autoencoder', show=True)
